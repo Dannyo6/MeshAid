@@ -7,7 +7,9 @@ import dev.meshaid.app.data.local.entity.SeenPacketEntity
 import dev.meshaid.app.domain.models.Priority
 import dev.meshaid.app.protocol.MeshAidPacket
 import dev.meshaid.app.protocol.MeshAidPacketCodec
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 /**
  * Single point of truth for all persistence operations in the MeshAid relay pipeline.
@@ -47,13 +49,13 @@ class MeshAidRepository(private val dao: MeshAidDao) {
      *
      * @return [IngestResult] indicating whether the packet was accepted, was a duplicate, or was expired.
      */
-    suspend fun ingest(packet: MeshAidPacket): IngestResult {
+    suspend fun ingest(packet: MeshAidPacket): IngestResult = withContext(Dispatchers.IO) {
         val messageId = packet.messageIdHex
 
         // 1. Deduplication check
         if (dao.hasSeen(messageId)) {
             Log.d(TAG, "Duplicate suppressed: $messageId")
-            return IngestResult.DUPLICATE
+            return@withContext IngestResult.DUPLICATE
         }
 
         // 2. Record seen immediately (before persistence) to handle concurrent ingestion
@@ -68,7 +70,7 @@ class MeshAidRepository(private val dao: MeshAidDao) {
         }
         if (expiryTimestamp <= nowSeconds) {
             Log.w(TAG, "Ignoring already-expired packet: $messageId (expiry=$expiryTimestamp, now=$nowSeconds)")
-            return IngestResult.EXPIRED
+            return@withContext IngestResult.EXPIRED
         }
 
         // 4. Encode to wire bytes
@@ -76,7 +78,7 @@ class MeshAidRepository(private val dao: MeshAidDao) {
             MeshAidPacketCodec.encodePacket(packet)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to encode packet $messageId: ${e.message}")
-            return IngestResult.ERROR
+            return@withContext IngestResult.ERROR
         }
 
         // 5. Persist
@@ -95,17 +97,17 @@ class MeshAidRepository(private val dao: MeshAidDao) {
         if (rowId == -1L) {
             // IGNORE conflict – already in queue from a concurrent ingest
             Log.d(TAG, "Insert ignored (concurrent duplicate): $messageId")
-            return IngestResult.DUPLICATE
+            return@withContext IngestResult.DUPLICATE
         }
 
         // 6. Enforce cap
         dao.enforceQueueCap(MAX_QUEUE_SIZE)
 
         Log.i(TAG, "Ingested packet $messageId (priority=${packet.priority}, ttl=${packet.ttlSeconds})")
-        return IngestResult.ACCEPTED
+        IngestResult.ACCEPTED
     }
 
-    // ─── Queue Access ─────────────────────────────────────────────────────────
+    // ─── Queue Access ───────────────────────────────────────────────────────────
 
     /**
      * Returns a snapshot of the pending queue ordered by (priority ASC, createdAt DESC).
@@ -113,9 +115,9 @@ class MeshAidRepository(private val dao: MeshAidDao) {
      *
      * @param limit  Maximum number of packets to return (default [MAX_QUEUE_SIZE]).
      */
-    suspend fun getPendingQueue(limit: Int = MAX_QUEUE_SIZE): List<MeshAidMessageEntity> {
+    suspend fun getPendingQueue(limit: Int = MAX_QUEUE_SIZE): List<MeshAidMessageEntity> = withContext(Dispatchers.IO) {
         val nowSeconds = System.currentTimeMillis() / 1000L
-        return dao.getPendingQueue(currentTimestampSeconds = nowSeconds, limit = limit)
+        dao.getPendingQueue(currentTimestampSeconds = nowSeconds, limit = limit)
     }
 
     /**
@@ -187,16 +189,16 @@ class MeshAidRepository(private val dao: MeshAidDao) {
         return ingest(packet)
     }
 
-    // ─── Status Updates ───────────────────────────────────────────────────────
+    // ─── Status Updates ─────────────────────────────────────────────────────
 
     /**
      * Marks a message as relayed after a successful BLE broadcast.
      */
-    suspend fun markRelayed(messageId: String) {
+    suspend fun markRelayed(messageId: String) = withContext(Dispatchers.IO) {
         dao.updateRelayStatus(messageId, isRelayed = true)
     }
 
-    // ─── Maintenance ──────────────────────────────────────────────────────────
+    // ─── Maintenance ──────────────────────────────────────────────────────
 
     /**
      * Performs a full maintenance sweep:
@@ -205,14 +207,14 @@ class MeshAidRepository(private val dao: MeshAidDao) {
      *
      * Should be called at the start of each advertising cycle (or on a periodic timer).
      */
-    suspend fun runMaintenance() {
+    suspend fun runMaintenance() = withContext(Dispatchers.IO) {
         val nowSeconds = System.currentTimeMillis() / 1000L
         val expiredDeleted = dao.deleteExpiredMessages(nowSeconds)
         val seenPruned = dao.pruneOldSeenPackets(System.currentTimeMillis() - SeenPacketEntity.SEEN_TTL_MS)
         Log.d(TAG, "Maintenance: expired=$expiredDeleted deleted, seen=$seenPruned pruned")
     }
 
-    // ─── Result Types ─────────────────────────────────────────────────────────
+    // ─── Result Types ─────────────────────────────────────────────────
 
     enum class IngestResult {
         /** Packet accepted and persisted to the relay queue. */
