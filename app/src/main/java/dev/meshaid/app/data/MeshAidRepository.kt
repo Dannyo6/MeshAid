@@ -145,6 +145,13 @@ class MeshAidRepository(private val dao: MeshAidDao) {
         dao.observeRecentMessages(limit)
 
     /**
+     * Checks if a packet has already been observed.
+     */
+    suspend fun hasSeen(messageId: String): Boolean = withContext(Dispatchers.IO) {
+        dao.hasSeen(messageId)
+    }
+
+    /**
      * Inserts an outbound emergency message created by the user node.
      *
      * Constructs a [MeshAidPacket] with the given priority, headcount, notes, and coordinates,
@@ -157,7 +164,7 @@ class MeshAidRepository(private val dao: MeshAidDao) {
         latitude: Float? = null,
         longitude: Float? = null,
         ttlSeconds: Long = 14400L
-    ): IngestResult {
+    ): IngestResult = withContext(Dispatchers.IO) {
         val randomId = ByteArray(8).apply { java.security.SecureRandom().nextBytes(this) }
         val payloadTypeStr = when (priority) {
             Priority.CIVILIAN_SOS -> "SOS"
@@ -179,14 +186,28 @@ class MeshAidRepository(private val dao: MeshAidDao) {
             signature = ByteArray(64),
             payload = payloadJson.toByteArray(Charsets.UTF_8)
         )
-        return ingest(packet)
+        ingest(packet)
     }
 
     /**
      * Overload: Inserts an outbound [MeshAidPacket] directly.
      */
-    suspend fun insertOutboundMessage(packet: MeshAidPacket): IngestResult {
-        return ingest(packet)
+    suspend fun insertOutboundMessage(packet: MeshAidPacket): IngestResult = withContext(Dispatchers.IO) {
+        ingest(packet)
+    }
+
+    /**
+     * Retrieves un-synced messages ordered by priority and creation time.
+     */
+    suspend fun getUnsyncedMessages(limit: Int = 50): List<MeshAidMessageEntity> = withContext(Dispatchers.IO) {
+        dao.getUnsyncedMessages(limit)
+    }
+
+    /**
+     * Marks messages as synced to the edge-to-cloud gateway.
+     */
+    suspend fun markAsSynced(messageIds: List<String>) = withContext(Dispatchers.IO) {
+        dao.markAsSynced(messageIds)
     }
 
     // ─── Status Updates ─────────────────────────────────────────────────────
