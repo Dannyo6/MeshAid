@@ -345,4 +345,90 @@ class MeshAidPacketCodecTest {
         encoded[31] = 10 // declares 10 bytes, but only 3 exist
         MeshAidPacketCodec.decodePacket(encoded)
     }
+
+    @Test
+    fun testCrossHopRelayPreservesSignatureAndRejectsZeroSignature() {
+        val keyPair = MeshAidPacketCodec.generateKeyPair()
+        val publicKeyBytes = keyPair.public.encoded
+        val payload = "{\"sos\":\"relay-hop-test\"}".toByteArray(Charsets.UTF_8)
+
+        val originPacket = MeshAidPacketCodec.signPacket(
+            MeshAidPacket(
+                version = 1,
+                priority = Priority.CIVILIAN_SOS,
+                hopCount = 0,
+                messageId = byteArrayOf(0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80.toByte()),
+                timestampSeconds = 1716000000L,
+                ttlSeconds = 7200L,
+                latitude = 12.9716f,
+                longitude = 77.5946f,
+                payload = payload
+            ),
+            keyPair.private
+        )
+
+        // Increment hopCount on relay (0 -> 5) without re-signing
+        val relayedEncoded = MeshAidPacketCodec.encodePacket(originPacket.copy(hopCount = 5))
+        val decodedRelayed = MeshAidPacketCodec.decodePacket(
+            relayedEncoded,
+            publicKeyBytes = publicKeyBytes,
+            requireSignature = true
+        )
+        assertEquals(5, decodedRelayed.hopCount)
+        assertTrue(MeshAidPacketCodec.verifySignature(decodedRelayed, publicKeyBytes))
+
+        // Tampering with priority (offset 3) must fail
+        val tamperedPriority = relayedEncoded.clone()
+        tamperedPriority[3] = Priority.EMERGENCY_AUTHORITY.tier.toByte()
+        var priorityFailed = false
+        try {
+            MeshAidPacketCodec.decodePacket(tamperedPriority, publicKeyBytes = publicKeyBytes)
+        } catch (e: PacketIntegrityException) {
+            priorityFailed = true
+        }
+        assertTrue("Tampering priority must fail Ed25519 verification", priorityFailed)
+
+        // Tampering with payload must fail
+        val tamperedPayload = relayedEncoded.clone()
+        tamperedPayload[tamperedPayload.size - 2] = (tamperedPayload[tamperedPayload.size - 2].toInt() xor 0xFF).toByte()
+        var payloadFailed = false
+        try {
+            MeshAidPacketCodec.decodePacket(tamperedPayload, publicKeyBytes = publicKeyBytes)
+        } catch (e: PacketIntegrityException) {
+            payloadFailed = true
+        }
+        assertTrue("Tampering payload must fail Ed25519 verification", payloadFailed)
+
+        // All-zero signature must be rejected
+        val unsignedPacket = originPacket.copy(signature = ByteArray(64))
+        assertFalse(MeshAidPacketCodec.verifySignature(unsignedPacket, publicKeyBytes))
+        var zeroSigRejected = false
+        try {
+            MeshAidPacketCodec.decodePacket(
+                MeshAidPacketCodec.encodePacket(unsignedPacket),
+                requireSignature = true
+            )
+        } catch (e: PacketIntegrityException) {
+            zeroSigRejected = true
+        }
+        assertTrue("All-zero signature must be rejected", zeroSigRejected)
+
+        // Non-hex ID with >= 16 chars should normalize consistently via SHA-256 (not corrupt bytes)
+        val nonHexId = "NODE_USER_EMERGENCY_1"
+        val packetWithNonHexId = originPacket.copy(
+            messageId = MeshAidPacketCodec.messageToPacket(
+                MeshAidMessage(
+                    id = nonHexId,
+                    senderId = "NODE",
+                    timestamp = 1716000000000L,
+                    ttl = 7200L,
+                    priority = Priority.CIVILIAN_SOS,
+                    type = PayloadType.SOS,
+                    payloadJson = "{}",
+                    checksum = "00000000"
+                )
+            ).messageId
+        )
+        assertEquals(8, packetWithNonHexId.messageId.size)
+    }
 }

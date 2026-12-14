@@ -10,6 +10,7 @@ import dev.meshaid.app.protocol.MeshAidPacketCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import java.security.KeyPair
 
 /**
  * Single point of truth for all persistence operations in the MeshAid relay pipeline.
@@ -24,8 +25,12 @@ import kotlinx.coroutines.withContext
  * 4. **Maintenance**: Expiry pruning, seen-cache sweeping, and low-priority eviction.
  *
  * @param dao  Injected DAO instance (injectable for testing).
+ * @param nodeKeyPair Optional Ed25519 keypair for signing outbound packets (defaults to JCA Ed25519 keygen).
  */
-class MeshAidRepository(private val dao: MeshAidDao) {
+class MeshAidRepository(
+    private val dao: MeshAidDao,
+    private val nodeKeyPair: KeyPair? = runCatching { MeshAidPacketCodec.generateKeyPair() }.getOrNull()
+) {
 
     companion object {
         private const val TAG = "MeshAidRepository"
@@ -172,9 +177,22 @@ class MeshAidRepository(private val dao: MeshAidDao) {
             Priority.GENERAL_INFO -> "BULLETIN"
             Priority.EMERGENCY_AUTHORITY -> "EMERGENCY"
         }
-        val escapedNotes = notes.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
-        val payloadJson = """{"type":"$payloadTypeStr","headcount":$headcount,"notes":"$escapedNotes"}"""
-        val packet = MeshAidPacket(
+        val escapedNotes = notes
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        val rawPubKeyHex = nodeKeyPair?.public?.encoded?.let { der ->
+            val raw = if (der.size >= 32) der.copyOfRange(der.size - 32, der.size) else der
+            raw.joinToString("") { "%02x".format(it) }
+        }
+        val payloadJson = if (rawPubKeyHex != null) {
+            """{"type":"$payloadTypeStr","headcount":$headcount,"notes":"$escapedNotes","publicKey":"$rawPubKeyHex"}"""
+        } else {
+            """{"type":"$payloadTypeStr","headcount":$headcount,"notes":"$escapedNotes"}"""
+        }
+        val unsignedPacket = MeshAidPacket(
             version = 1,
             priority = priority,
             hopCount = 0,
@@ -186,6 +204,11 @@ class MeshAidRepository(private val dao: MeshAidDao) {
             signature = ByteArray(64),
             payload = payloadJson.toByteArray(Charsets.UTF_8)
         )
+        val packet = if (nodeKeyPair != null) {
+            MeshAidPacketCodec.signPacket(unsignedPacket, nodeKeyPair.private)
+        } else {
+            unsignedPacket
+        }
         ingest(packet)
     }
 

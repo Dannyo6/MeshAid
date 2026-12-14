@@ -202,6 +202,7 @@ class BleScannerManager(private val context: Context? = null) {
 
         override fun onScanFailed(errorCode: Int) {
             Log.w(TAG, "BLE Scan failed with errorCode: $errorCode")
+            isScanning = false
             onScanError?.invoke(errorCode, "Scan failed with error $errorCode")
         }
     }

@@ -230,4 +230,49 @@ describe('Wire Packet Codec & Ed25519 Cryptography (96-Byte Framing)', () => {
       (err: Error) => err instanceof ExpiredPacketError
     );
   });
+
+  test('preserves valid Ed25519 signature across hopCount increments while rejecting priority or payload tampering', () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const rawPub = publicKey.export({ type: 'spki', format: 'der' }).subarray(12);
+
+    const originFrame = signWirePacket(
+      {
+        priority: Priority.CIVILIAN_SOS,
+        hopCount: 0,
+        messageId: 'eeeeeeeeeeeeeeee',
+        timestampSeconds: Math.floor(Date.now() / 1000),
+        ttlSeconds: 3600,
+        latitude: 12.9716,
+        longitude: 77.5946,
+        payload: { details: 'Cross-hop relay test', publicKey: rawPub.toString('hex') }
+      },
+      privateKey
+    );
+
+    // Relay increments hopCount (0 -> 4) at wire bytes 04..05 without re-signing
+    const relayedFrame = Buffer.from(originFrame);
+    relayedFrame.writeUInt16BE(4, 4);
+
+    const decodedRelayed = decodeWirePacket(relayedFrame);
+    assert.equal(decodedRelayed.hopCount, 4);
+    assert.equal(decodedRelayed.priority, Priority.CIVILIAN_SOS);
+
+    // Tampering with priority (offset 3) must still fail verification
+    const tamperedPriority = Buffer.from(relayedFrame);
+    tamperedPriority[3] = Priority.EMERGENCY_AUTHORITY;
+    assert.throws(
+      () => decodeWirePacket(tamperedPriority),
+      (err: Error) => err instanceof PacketIntegrityError && /tampered/i.test(err.message)
+    );
+
+    // Tampering with payload must still fail verification
+    const tamperedPayload = Buffer.from(relayedFrame);
+    const idx = tamperedPayload.indexOf(Buffer.from('Cross-hop'));
+    assert.ok(idx > 0);
+    tamperedPayload[idx] = 'X'.charCodeAt(0);
+    assert.throws(
+      () => decodeWirePacket(tamperedPayload),
+      (err: Error) => err instanceof PacketIntegrityError && /tampered/i.test(err.message)
+    );
+  });
 });

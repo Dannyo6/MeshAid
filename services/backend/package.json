@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@meshaid/protocol": "*",
+    "@meshaid/protocol": "file:../../packages/protocol",
     "ws": "^8.21.3"
   },
   "devDependencies": {

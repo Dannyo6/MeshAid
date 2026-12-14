@@ -151,7 +151,7 @@ export function normalizeMessageId(id: string | Buffer): Buffer {
 
 /**
  * Collects the canonical signable bytes covered by the Ed25519 signature
- * (32 bytes header 00..31 + N bytes payload)
+ * (30 bytes immutable header: 00..03 + 06..31, omitting mutable hopCount at 04..05, + N bytes payload)
  */
 export function getSignableBytes(packet: {
   version?: number;
@@ -178,19 +178,19 @@ export function getSignableBytes(packet: {
 
   const idBuf = normalizeMessageId(packet.messageId);
 
-  const buf = Buffer.alloc(32 + payloadBuf.length);
+  const buf = Buffer.alloc(30 + payloadBuf.length);
   buf[0] = MAGIC_BYTES[0]; // 0x4D
   buf[1] = MAGIC_BYTES[1]; // 0x41
   buf.writeUInt8(packet.version ?? 1, 2);
   buf.writeUInt8(packet.priority, 3);
-  buf.writeUInt16BE(packet.hopCount ?? 0, 4);
-  idBuf.copy(buf, 6, 0, 8);
-  buf.writeUInt32BE(packet.timestampSeconds, 14);
-  buf.writeUInt32BE(packet.ttlSeconds, 18);
-  buf.writeFloatBE(packet.latitude != null ? packet.latitude : NaN, 22);
-  buf.writeFloatBE(packet.longitude != null ? packet.longitude : NaN, 26);
-  buf.writeUInt16BE(payloadBuf.length, 30);
-  payloadBuf.copy(buf, 32);
+  // Skip bytes 04..05 (hopCount) so relays can increment hopCount without invalidating the origin signature
+  idBuf.copy(buf, 4, 0, 8);
+  buf.writeUInt32BE(packet.timestampSeconds, 12);
+  buf.writeUInt32BE(packet.ttlSeconds, 16);
+  buf.writeFloatBE(packet.latitude != null ? packet.latitude : NaN, 20);
+  buf.writeFloatBE(packet.longitude != null ? packet.longitude : NaN, 24);
+  buf.writeUInt16BE(payloadBuf.length, 28);
+  payloadBuf.copy(buf, 30);
 
   return buf;
 }
@@ -378,8 +378,8 @@ export function decodeWirePacket(
     }
 
     const keyObj = toPublicKeyObject(pubKey);
-    // Canonical signable bytes: 32 bytes header (offsets 0..31) + payload (offset 96..)
-    const signableBytes = Buffer.concat([bytes.subarray(0, 32), bytes.subarray(96)]);
+    // Canonical signable bytes: immutable header bytes (0..3, 6..31) + payload (96..), excluding hopCount (4..5)
+    const signableBytes = Buffer.concat([bytes.subarray(0, 4), bytes.subarray(6, 32), bytes.subarray(96)]);
     const isValid = crypto.verify(null, signableBytes, keyObj, signature);
     if (!isValid) {
       throw new PacketIntegrityError(

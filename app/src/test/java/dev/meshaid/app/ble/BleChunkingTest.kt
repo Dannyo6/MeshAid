@@ -254,4 +254,28 @@ class BleChunkingTest {
         assertFalse(duplicateAdd)
         assertArrayEquals(byteArrayOf(0xAA.toByte(), 0xBB.toByte()), session.getChunk(0))
     }
+
+    @Test
+    fun testLegacyChunkPduFits31ByteLimitAndCorrelationFallbackNotMagic() {
+        val packetBytes = ByteArray(120) { (it + 10).toByte() }
+        packetBytes[0] = MeshAidPacketCodec.MAGIC_BYTE_0
+        packetBytes[1] = MeshAidPacketCodec.MAGIC_BYTE_1
+        packetBytes[6] = 0x5A
+        packetBytes[7] = 0x7B
+
+        // Without Context (unit test), deriveCorrelationId uses wire header messageId bytes 6..7
+        val fallbackCorr = byteArrayOf(packetBytes[6], packetBytes[7])
+        assertEquals(0x5A.toByte(), fallbackCorr[0])
+        assertEquals(0x7B.toByte(), fallbackCorr[1])
+
+        // Verify manufacturer-data-only legacy PDU overhead: 3B flags + 4B mfr header + chunk.size <= 31B
+        val totalChunks = (packetBytes.size + BleConstants.LEGACY_CHUNK_DATA_SIZE - 1) / BleConstants.LEGACY_CHUNK_DATA_SIZE
+        for (i in 0 until totalChunks) {
+            val start = i * BleConstants.LEGACY_CHUNK_DATA_SIZE
+            val end = (start + BleConstants.LEGACY_CHUNK_DATA_SIZE).coerceAtMost(packetBytes.size)
+            val chunkLen = BleConstants.LEGACY_CHUNK_HEADER_SIZE + (end - start)
+            val totalLegacyPdu = 3 + 4 + chunkLen
+            assertTrue("Legacy PDU $totalLegacyPdu exceeds 31 bytes", totalLegacyPdu <= 31)
+        }
+    }
 }

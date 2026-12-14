@@ -172,7 +172,6 @@ class MeshRelayService : Service() {
                 if (packetToBroadcast != null) {
                     Log.i(TAG, "Triggering immediate BLE broadcast: ${entityToBroadcast.messageId} (priority=${entityToBroadcast.priority})")
                     advertiserManager.broadcastPacket(packetToBroadcast)
-                    repository.markRelayed(entityToBroadcast.messageId)
                 }
             }
         }
@@ -183,16 +182,20 @@ class MeshRelayService : Service() {
     private fun setupInboundPacketHandling() {
         scannerManager.onPacketReceived = { inboundPacket ->
             serviceScope.launch(Dispatchers.IO) {
-                val result = repository.ingest(inboundPacket)
-
-                if (result == IngestResult.ACCEPTED) {
-                    Log.i(TAG, "Relaying inbound packet: ${inboundPacket.messageIdHex} (Hops: ${inboundPacket.hopCount})")
-                    _relayedPacketsFlow.tryEmit(inboundPacket)
-
-                    // Store-carry-forward: bump hop count and re-ingest for relay
-                    if (inboundPacket.hopCount < MAX_RELAY_HOPS) {
-                        val relayedCopy = inboundPacket.copy(hopCount = inboundPacket.hopCount + 1)
-                        repository.ingest(relayedCopy)
+                if (inboundPacket.hopCount < MAX_RELAY_HOPS) {
+                    // Increment hopCount BEFORE ingestion so seen_packets deduplication does not drop the relayed copy
+                    val relayedCopy = inboundPacket.copy(hopCount = inboundPacket.hopCount + 1)
+                    val result = repository.ingest(relayedCopy)
+                    if (result == IngestResult.ACCEPTED) {
+                        Log.i(TAG, "Relaying inbound packet: ${relayedCopy.messageIdHex} (Hops: ${relayedCopy.hopCount})")
+                        _relayedPacketsFlow.tryEmit(relayedCopy)
+                    }
+                } else {
+                    // Hop ceiling reached: store locally for UI/gateway sync without continuing RF relay
+                    val result = repository.ingest(inboundPacket)
+                    if (result == IngestResult.ACCEPTED) {
+                        repository.markRelayed(inboundPacket.messageIdHex)
+                        _relayedPacketsFlow.tryEmit(inboundPacket)
                     }
                 }
             }
@@ -217,6 +220,7 @@ class MeshRelayService : Service() {
                 // Step 2 – fetch current queue snapshot
                 val pendingQueue: List<MeshAidMessageEntity> = repository.getPendingQueue()
 
+                var dwellMs = CYCLIC_ADVERTISE_INTERVAL_MS
                 if (pendingQueue.isNotEmpty()) {
                     currentIdx = currentIdx % pendingQueue.size
                     val entityToBroadcast = pendingQueue[currentIdx]
@@ -232,7 +236,12 @@ class MeshRelayService : Service() {
                     if (packetToBroadcast != null) {
                         Log.d(TAG, "Cyclic broadcasting: ${entityToBroadcast.messageId} (priority=${entityToBroadcast.priority})")
                         advertiserManager.broadcastPacket(packetToBroadcast)
-                        repository.markRelayed(entityToBroadcast.messageId)
+                        val chunkCount = if (advertiserManager.isExtendedAdvertisingSupported()) {
+                            1
+                        } else {
+                            ((entityToBroadcast.wireBytes.size + 19) / 20).coerceAtLeast(1)
+                        }
+                        dwellMs = maxOf(CYCLIC_ADVERTISE_INTERVAL_MS, chunkCount * 650L)
                     }
 
                     currentIdx = (currentIdx + 1) % pendingQueue.size
@@ -243,7 +252,7 @@ class MeshRelayService : Service() {
                     }
                 }
 
-                delay(CYCLIC_ADVERTISE_INTERVAL_MS)
+                delay(dwellMs)
             }
         }
     }

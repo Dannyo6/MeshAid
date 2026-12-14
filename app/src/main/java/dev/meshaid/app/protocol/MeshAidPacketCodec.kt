@@ -166,7 +166,8 @@ object MeshAidPacketCodec {
         bytes: ByteArray,
         currentTimeSeconds: Long? = null,
         expectedChecksum: String? = null,
-        publicKeyBytes: ByteArray? = null
+        publicKeyBytes: ByteArray? = null,
+        requireSignature: Boolean = false
     ): MeshAidPacket {
         if (bytes.size < FIXED_HEADER_SIZE) {
             throw PacketIntegrityException("Packet length ${bytes.size} is less than minimum header size ($FIXED_HEADER_SIZE)")
@@ -260,6 +261,10 @@ object MeshAidPacketCodec {
         }
 
         // Ed25519 signature tamper detection
+        val isAllZeroSignature = signature.all { it == 0.toByte() }
+        if ((requireSignature || publicKeyBytes != null) && isAllZeroSignature) {
+            throw PacketIntegrityException("Packet is unsigned (all 64 signature bytes are zero)")
+        }
         if (publicKeyBytes != null) {
             if (!verifySignature(packet, publicKeyBytes)) {
                 throw PacketIntegrityException("Ed25519 signature verification failed: packet has been tampered with")
@@ -271,15 +276,19 @@ object MeshAidPacketCodec {
 
     /**
      * Collects all immutable packet fields into the byte array covered by Ed25519 signature
-     * (32B Header 00..31 + N bytes payload)
+     * (30B immutable header 00..03 + 06..31, omitting mutable hopCount 04..05, + N bytes payload)
      */
     fun getSignableBytes(packet: MeshAidPacket): ByteArray {
-        val buffer = ByteBuffer.allocate(32 + packet.payload.size).order(ByteOrder.BIG_ENDIAN)
+        require(packet.messageId.size == 8) { "Message ID must be exactly 8 bytes" }
+        require(packet.payload.size <= MAX_PAYLOAD_SIZE) {
+            "Payload size exceeds $MAX_PAYLOAD_SIZE bytes (got ${packet.payload.size})"
+        }
+        val buffer = ByteBuffer.allocate(30 + packet.payload.size).order(ByteOrder.BIG_ENDIAN)
         buffer.put(MAGIC_BYTE_0)
         buffer.put(MAGIC_BYTE_1)
         buffer.put(packet.version.toByte())
         buffer.put(packet.priority.tier.toByte())
-        buffer.putShort(packet.hopCount.toShort())
+        // Skip hopCount (wire bytes 04..05) so relays can increment hops without invalidating signature
         buffer.put(packet.messageId)
         buffer.putInt((packet.timestampSeconds and 0xFFFFFFFFL).toInt())
         buffer.putInt((packet.ttlSeconds and 0xFFFFFFFFL).toInt())
@@ -314,6 +323,9 @@ object MeshAidPacketCodec {
      * Verifies the packet's Ed25519 signature against the given public key
      */
     fun verifySignature(packet: MeshAidPacket, publicKey: PublicKey): Boolean {
+        if (packet.signature.size != 64 || packet.signature.all { it == 0.toByte() }) {
+            return false
+        }
         return try {
             val signable = getSignableBytes(packet)
             val sig = Signature.getInstance("Ed25519")
@@ -399,7 +411,7 @@ object MeshAidPacketCodec {
     }
 
     private fun parseOrDeriveIdBytes(id: String): ByteArray {
-        val hexClean = id.replace("-", "").lowercase()
+        val hexClean = id.replace(Regex("[^0-9a-fA-F]"), "").lowercase()
         return if (hexClean.length >= 16) {
             hexToBytes(hexClean.substring(0, 16))
         } else {

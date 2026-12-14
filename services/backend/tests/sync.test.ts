@@ -10,7 +10,13 @@ import {
   encodeWirePacket,
   signWirePacket
 } from '@meshaid/protocol';
-import { server, clearStores, wss } from '../src/server.ts';
+import {
+  server,
+  clearStores,
+  wss,
+  addTrustedAuthorityKey,
+  clearTrustedAuthorityKeys
+} from '../src/server.ts';
 
 // Helper to create an Ed25519 keypair and public key hex
 function createTestKeyPair() {
@@ -73,6 +79,7 @@ function createSignedTestPacket(options: {
 describe('Gateway Ingestion Service & Telemetry API', () => {
   beforeEach(() => {
     clearStores();
+    clearTrustedAuthorityKeys();
   });
 
   after(() => {
@@ -148,9 +155,9 @@ describe('Gateway Ingestion Service & Telemetry API', () => {
       .send({ packets: [tamperedPayloadBuf.toString('base64')] })
       .expect(400);
 
-    // 3. Tampered header field (modifying hop count or priority)
+    // 3. Tampered header field (modifying priority at offset 3)
     const tamperedHeaderBuf = Buffer.from(valid.buffer);
-    tamperedHeaderBuf[1] = Priority.EMERGENCY_AUTHORITY; // Alter priority byte
+    tamperedHeaderBuf[3] = Priority.EMERGENCY_AUTHORITY; // Alter priority byte
 
     await request(server)
       .post('/api/mesh/sync')
@@ -292,6 +299,7 @@ describe('Gateway Ingestion Service & Telemetry API', () => {
       timestampSeconds: now - 200,
       payloadData: { text: 'P0 ALERT: Tsunami evacuation order' }
     });
+    addTrustedAuthorityKey(p0Packet.keyPair.publicKeyHex);
 
     const p2Packet = createSignedTestPacket({
       priority: Priority.RESOURCE_LOGISTICS, // P2
@@ -313,5 +321,57 @@ describe('Gateway Ingestion Service & Telemetry API', () => {
     assert.equal(list[1].priority, Priority.CIVILIAN_SOS, 'Second incident must be P1');
     assert.equal(list[2].priority, Priority.RESOURCE_LOGISTICS, 'Third incident must be P2');
     assert.equal(list[3].priority, Priority.GENERAL_INFO, 'Fourth incident must be P3');
+  });
+
+  test('rejects untrusted P0 EMERGENCY_AUTHORITY alerts while accepting relayed hopCount increments', async () => {
+    const untrustedP0 = createSignedTestPacket({
+      priority: Priority.EMERGENCY_AUTHORITY,
+      messageId: '9999999999999999',
+      payloadData: { text: 'Spoofed dam breach alert' }
+    });
+
+    await request(server)
+      .post('/api/mesh/sync')
+      .send({ packets: [untrustedP0.base64] })
+      .expect(400);
+
+    // Relayed P1 packet (hopCount incremented 0 -> 3 in wire header without re-signing) succeeds
+    const originP1 = createSignedTestPacket({
+      priority: Priority.CIVILIAN_SOS,
+      hopCount: 0,
+      messageId: '8888888888888888'
+    });
+    const relayedBuf = Buffer.from(originP1.buffer);
+    relayedBuf.writeUInt16BE(3, 4);
+
+    // Mixed batch: 1 valid relayed packet + 1 untrusted P0 + 1 duplicate of the relayed packet
+    const mixedRes = await request(server)
+      .post('/api/mesh/sync')
+      .send({
+        packets: [
+          relayedBuf.toString('base64'),
+          untrustedP0.base64,
+          relayedBuf.toString('base64')
+        ]
+      })
+      .expect(200);
+
+    assert.equal(mixedRes.body.accepted, 1);
+    assert.equal(mixedRes.body.duplicates, 1);
+    assert.equal(mixedRes.body.rejected, 1);
+  });
+
+  test('rejects sync bodies exceeding 1 MB with 413 Payload Too Large and disables legacy /api/v1/sync/ingest', async () => {
+    const oversized = JSON.stringify({ packets: ['A'.repeat(1024 * 1024 + 64)] });
+    await request(server)
+      .post('/api/mesh/sync')
+      .set('Content-Type', 'application/json')
+      .send(oversized)
+      .expect(413);
+
+    await request(server)
+      .post('/api/v1/sync/ingest')
+      .send({ id: 'unauthenticated-bypass' })
+      .expect(410);
   });
 });

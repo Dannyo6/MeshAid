@@ -29,6 +29,8 @@ class BleAdvertiserManager(private val context: Context) {
     companion object {
         private const val TAG = "BleAdvertiserManager"
         private const val CHUNK_CYCLE_INTERVAL_MS = 600L
+        private const val EXTENDED_SERVICE_DATA_OVERHEAD_BYTES = 39 // 3B flags + 18B UUID + 18B ServiceData header
+        private const val MAX_LEGACY_CHUNKS = 16
     }
 
     private val bluetoothManager: BluetoothManager? =
@@ -45,8 +47,9 @@ class BleAdvertiserManager(private val context: Context) {
     var isAdvertising: Boolean = false
         private set
 
-    // Extended advertising set reference
+    // Extended advertising set reference and registered callback
     private var currentAdvertisingSet: AdvertisingSet? = null
+    private var currentAdvertisingSetCallback: AdvertisingSetCallback? = null
 
     // Legacy chunk rotation state
     private var activeChunks: List<ByteArray> = emptyList()
@@ -77,6 +80,14 @@ class BleAdvertiserManager(private val context: Context) {
         broadcastBytes(encodedBytes, packet.messageId)
     }
 
+    private fun maxExtendedPayloadBytes(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return 0
+        val hwMax = bluetoothAdapter?.leMaximumAdvertisingDataLength ?: BleConstants.EXTENDED_ADVERTISING_MAX_SIZE
+        return (hwMax - EXTENDED_SERVICE_DATA_OVERHEAD_BYTES)
+            .coerceAtMost(BleConstants.EXTENDED_ADVERTISING_MAX_SIZE)
+            .coerceAtLeast(0)
+    }
+
     /**
      * Broadcasts raw packet bytes
      */
@@ -90,9 +101,9 @@ class BleAdvertiserManager(private val context: Context) {
             return
         }
 
-        if (isExtendedAdvertisingSupported() && packetBytes.size <= BleConstants.EXTENDED_ADVERTISING_MAX_SIZE) {
+        if (isExtendedAdvertisingSupported() && packetBytes.size <= maxExtendedPayloadBytes()) {
             Log.d(TAG, "Broadcasting ${packetBytes.size} bytes via Extended Advertising")
-            startExtendedAdvertising(packetBytes)
+            startExtendedAdvertising(packetBytes, messageId)
         } else {
             Log.d(TAG, "Broadcasting ${packetBytes.size} bytes via Legacy Advertising chunking fallback")
             startLegacyChunkedAdvertising(packetBytes, messageId)
@@ -102,7 +113,7 @@ class BleAdvertiserManager(private val context: Context) {
     /**
      * Starts BLE 5.0+ Extended Advertising
      */
-    private fun startExtendedAdvertising(packetBytes: ByteArray) {
+    private fun startExtendedAdvertising(packetBytes: ByteArray, messageId: ByteArray? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
 
         try {
@@ -135,7 +146,8 @@ class BleAdvertiserManager(private val context: Context) {
                         onAdvertisingStarted?.invoke()
                     } else {
                         Log.w(TAG, "Extended advertising failed with status: $status, falling back to legacy")
-                        startLegacyChunkedAdvertising(packetBytes, null)
+                        currentAdvertisingSetCallback = null
+                        startLegacyChunkedAdvertising(packetBytes, messageId)
                     }
                 }
 
@@ -143,26 +155,50 @@ class BleAdvertiserManager(private val context: Context) {
                     Log.i(TAG, "Extended advertising set stopped")
                     isAdvertising = false
                     currentAdvertisingSet = null
+                    currentAdvertisingSetCallback = null
                     onAdvertisingStopped?.invoke()
                 }
             }
 
+            currentAdvertisingSetCallback = callback
             advertiser?.startAdvertisingSet(parameters, advertiseData, null, null, null, callback)
         } catch (e: SecurityException) {
+            currentAdvertisingSetCallback = null
             Log.e(TAG, "SecurityException starting extended advertising: ${e.message}")
             onAdvertisingError?.invoke(-2, "Missing BLUETOOTH_ADVERTISE permission")
         } catch (e: Exception) {
+            currentAdvertisingSetCallback = null
             Log.e(TAG, "Error starting extended advertising, falling back: ${e.message}")
-            startLegacyChunkedAdvertising(packetBytes, null)
+            startLegacyChunkedAdvertising(packetBytes, messageId)
         }
+    }
+
+    internal fun deriveCorrelationId(packetBytes: ByteArray, messageId: ByteArray?): ByteArray {
+        if (messageId != null && messageId.size >= 2) {
+            return byteArrayOf(messageId[0], messageId[1])
+        }
+        if (packetBytes.size >= 8 &&
+            packetBytes[0] == MeshAidPacketCodec.MAGIC_BYTE_0 &&
+            packetBytes[1] == MeshAidPacketCodec.MAGIC_BYTE_1
+        ) {
+            return byteArrayOf(packetBytes[6], packetBytes[7])
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(packetBytes)
+        return byteArrayOf(digest[0], digest[1])
     }
 
     /**
      * Starts Legacy Advertising with manufacturer-data chunking for legacy hardware
      */
     private fun startLegacyChunkedAdvertising(packetBytes: ByteArray, messageId: ByteArray?) {
-        val correlationId = messageId?.take(2)?.toByteArray() ?: byteArrayOf(packetBytes[0], packetBytes[1])
-        activeChunks = partitionIntoChunks(packetBytes, correlationId)
+        val correlationId = deriveCorrelationId(packetBytes, messageId)
+        val chunks = partitionIntoChunks(packetBytes, correlationId)
+        if (chunks.size > MAX_LEGACY_CHUNKS) {
+            Log.w(TAG, "Packet too large for legacy chunking: ${chunks.size} chunks > $MAX_LEGACY_CHUNKS")
+            onAdvertisingError?.invoke(-4, "Packet requires ${chunks.size} chunks (max $MAX_LEGACY_CHUNKS)")
+            return
+        }
+        activeChunks = chunks
         currentChunkIndex = 0
 
         if (activeChunks.isEmpty()) {
@@ -203,8 +239,8 @@ class BleAdvertiserManager(private val context: Context) {
                 .setTimeout(0)
                 .build()
 
+            // Omit 128-bit Service UUID in legacy mode so PDU stays <= 31 bytes (3B flags + 4B mfr hdr + <=24B chunk)
             val advertiseData = AdvertiseData.Builder()
-                .addServiceUuid(BleConstants.PARCEL_SERVICE_UUID)
                 .addManufacturerData(BleConstants.MANUFACTURER_ID, chunkBytes)
                 .setIncludeDeviceName(false)
                 .setIncludeTxPowerLevel(false)
@@ -269,8 +305,11 @@ class BleAdvertiserManager(private val context: Context) {
         activeChunks = emptyList()
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && currentAdvertisingSet != null) {
-                advertiser?.stopAdvertisingSet(object : AdvertisingSetCallback() {})
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                currentAdvertisingSetCallback?.let { cb ->
+                    advertiser?.stopAdvertisingSet(cb)
+                }
+                currentAdvertisingSetCallback = null
                 currentAdvertisingSet = null
             }
             advertiser?.stopAdvertising(legacyAdvertiseCallback)

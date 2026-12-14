@@ -79,4 +79,29 @@ class MeshAidRepositoryTest {
         val result2 = repository.insertOutboundMessage(packet)
         assertEquals(MeshAidRepository.IngestResult.DUPLICATE, result2)
     }
+
+    @Test
+    fun testInsertOutboundMessage_signsWithEd25519AndIncludesPublicKey() = runTest {
+        val keyPair = dev.meshaid.app.protocol.MeshAidPacketCodec.generateKeyPair()
+        val signedRepo = MeshAidRepository(fakeDao, keyPair)
+
+        val result = signedRepo.insertOutboundMessage(
+            priority = Priority.CIVILIAN_SOS,
+            notes = "Collapsed bridge\tsector A",
+            headcount = 3
+        )
+        assertEquals(MeshAidRepository.IngestResult.ACCEPTED, result)
+
+        val pending = signedRepo.getPendingQueue()
+        assertEquals(1, pending.size)
+
+        val decoded = dev.meshaid.app.protocol.MeshAidPacketCodec.decodePacket(
+            pending[0].rawPacket,
+            publicKeyBytes = keyPair.public.encoded,
+            requireSignature = true
+        )
+        assertTrue(decoded.signature.any { it != 0.toByte() })
+        val payloadStr = String(decoded.payload, Charsets.UTF_8)
+        assertTrue(payloadStr.contains("\"publicKey\":\""))
+    }
 }
